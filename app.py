@@ -4,23 +4,6 @@ app.py
 투자 지표 비교 분석, 인터랙티브 시각화 차트 대시보드 웹 애플리케이션.
 """
 
-import sys
-# Python 3.12+ 및 Streamlit Cloud 환경에서 pykrx의 pkg_resources 모듈 임포트 에러 방지용 shim
-try:
-    import pkg_resources
-except Exception:
-    try:
-        import setuptools.command
-        import pkg_resources
-    except Exception:
-        import types
-        pkg_mock = types.ModuleType("pkg_resources")
-        pkg_mock.resource_filename = lambda *args, **kwargs: ""
-        pkg_mock.resource_string = lambda *args, **kwargs: b""
-        pkg_mock.Requirement = type("Requirement", (), {"parse": lambda s: s})
-        pkg_mock.get_distribution = lambda *args, **kwargs: type("Dist", (), {"version": "1.0.0"})()
-        sys.modules["pkg_resources"] = pkg_mock
-
 import io
 import os
 import datetime
@@ -379,6 +362,46 @@ with st.sidebar:
         unsafe_allow_html=True
     )
 
+    # 0) 서버 캐시 DB 및 KIS 공용 토큰 연동 상태 위젯
+    db_stat = getattr(data_loader, 'get_db_status', lambda: {'connected': False, 'date': None, 'count': 0})()
+    kis_stat = getattr(data_loader, 'get_kis_token_status', lambda: {'available': False, 'expires_at_str': None})()
+
+    if db_stat.get('connected'):
+        st.markdown(
+            f"""
+            <div style='background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px;'>
+                <div style='display: flex; align-items: center; justify-content: space-between;'>
+                    <span style='font-size: 0.85rem; font-weight: 700; color: #34d399;'>🟢 서버 캐시 DB 연동</span>
+                    <span style='font-size: 0.75rem; color: #94a3b8;'>배당주 {db_stat.get('count', 0):,}개</span>
+                </div>
+                <div style='font-size: 0.78rem; color: #cbd5e1; margin-top: 4px;'>
+                    최신 수집: <span style='color: #38bdf8; font-weight: 600;'>{db_stat.get('date', '확인불가')}</span> (일별 마켓 DB)
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(
+            """
+            <div style='background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px;'>
+                <span style='font-size: 0.82rem; font-weight: 600; color: #fbbf24;'>🟡 마스터 파일 캐시 모드</span>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+    if kis_stat.get('available'):
+        st.markdown(
+            f"""
+            <div style='background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 8px; padding: 6px 10px; margin-bottom: 14px; font-size: 0.75rem; color: #38bdf8; display: flex; align-items: center; justify-content: space-between;'>
+                <span>🔑 KIS 공용 토큰 연동</span>
+                <span style='color: #94a3b8; font-size: 0.7rem;'>만료 {kis_stat.get('expires_at_str', '')}</span>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
     # 1) 시장 선택 (사용자 요청: KOSPI, KOSDAQ, S&P 500, NASDAQ)
     market_options = ["KOSPI", "KOSDAQ", "S&P 500", "NASDAQ"]
     if st.session_state.market_selection == "S&P500":
@@ -566,7 +589,7 @@ st.markdown(
     f"기준일: <span style='color: #38bdf8; font-weight: 600;'>{actual_mkt_date}</span>{mkt_status_tag} (종가 기준) &nbsp;|&nbsp; "
     f"선택 시장: <span style='color: #f8fafc; font-weight: 700;'>{active_market}</span> &nbsp;|&nbsp; "
     f"표시 통화: <span style='color: #34d399; font-weight: 600;'>{'원화(KRW, ₩)' if is_korean else '달러(USD, $)'}</span> &nbsp;|&nbsp; "
-    f"데이터 출처: <span style='color: #cbd5e1;'>{'KRX & 네이버 증권' if is_korean else 'S&P Dow Jones / Yahoo Finance'}</span>"
+    f"데이터 출처: <span style='color: #cbd5e1;'>{'서버 캐시 DB & 네이버 증권' if is_korean else 'S&P Dow Jones / Yahoo Finance'}</span>"
     f"{outdated_badge}"
     f"</div>",
     unsafe_allow_html=True

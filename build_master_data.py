@@ -21,33 +21,13 @@ MASTER_FILE = os.path.join(CURRENT_DIR, "dividend_stocks_master.csv")
 CACHE_DIR = os.path.join(CURRENT_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# 1. KRX 인증 설정
-def init_krx_credentials():
-    if not os.getenv('KRX_ID') or not os.getenv('KRX_PW'):
-        parent_dir = os.path.dirname(CURRENT_DIR)
-        api_key_path = os.path.join(parent_dir, "00 API Key", "KRX ID&PW.txt")
-        if os.path.exists(api_key_path):
-            try:
-                with open(api_key_path, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if line.startswith("ID :") or line.startswith("ID:"):
-                            os.environ['KRX_ID'] = line.split(":", 1)[1].strip()
-                        elif line.startswith("PW :") or line.startswith("PW:"):
-                            os.environ['KRX_PW'] = line.split(":", 1)[1].strip()
-            except Exception as e:
-                print(f"KRX 인증 파일 로드 실패: {e}")
-
-init_krx_credentials()
-
-# 2. 라이브러리 로드
+# 1. 라이브러리 로드
 try:
     from pykrx import stock
     HAS_PYKRX = True
-except Exception as e:
+except Exception:
     stock = None
     HAS_PYKRX = False
-    print(f"pykrx 로드 실패: {e}")
 
 import yfinance as yf
 try:

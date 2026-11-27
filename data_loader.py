@@ -4,82 +4,19 @@ data_loader.py
 투자 분석 지표, 시계열 주가 및 배당 이력, 서식 적용 엑셀 다운로드를 제공하는 모듈.
 """
 
-import sys
-# Python 3.12+ 및 Streamlit Cloud 환경에서 pykrx의 pkg_resources 모듈 임포트 에러 방지용 shim
-try:
-    import pkg_resources
-except Exception:
-    try:
-        import setuptools.command
-        import pkg_resources
-    except Exception:
-        import types
-        pkg_mock = types.ModuleType("pkg_resources")
-        pkg_mock.resource_filename = lambda *args, **kwargs: ""
-        pkg_mock.resource_string = lambda *args, **kwargs: b""
-        pkg_mock.Requirement = type("Requirement", (), {"parse": lambda s: s})
-        pkg_mock.get_distribution = lambda *args, **kwargs: type("Dist", (), {"version": "1.0.0"})()
-        sys.modules["pkg_resources"] = pkg_mock
-
 import os
 import io
+import json
+import sqlite3
 import datetime
+import xml.etree.ElementTree as et
 import pandas as pd
 import numpy as np
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-# 1. KRX 계정 인증 설정
-def init_krx_credentials():
-    """00 API Key 디렉토리의 KRX 계정 파일, 환경변수 또는 Streamlit Secrets 확인"""
-    try:
-        import streamlit as st
-        if hasattr(st, 'secrets'):
-            for id_key in ['KRX_ID', 'krx_id', 'krx-id', 'Krx_Id']:
-                if id_key in st.secrets and st.secrets[id_key]:
-                    os.environ['KRX_ID'] = str(st.secrets[id_key]).strip()
-                    break
-            for pw_key in ['KRX_PW', 'krx_pw', 'krx-pw', 'Krx_Pw']:
-                if pw_key in st.secrets and st.secrets[pw_key]:
-                    os.environ['KRX_PW'] = str(st.secrets[pw_key]).strip()
-                    break
-            for sec_name in ['krx', 'KRX', 'Krx']:
-                if sec_name in st.secrets:
-                    sec = st.secrets[sec_name]
-                    if isinstance(sec, dict):
-                        if 'id' in sec and not os.getenv('KRX_ID'):
-                            os.environ['KRX_ID'] = str(sec['id']).strip()
-                        if 'pw' in sec and not os.getenv('KRX_PW'):
-                            os.environ['KRX_PW'] = str(sec['pw']).strip()
-    except Exception:
-        pass
-
-    if not os.getenv('KRX_ID') or not os.getenv('KRX_PW'):
-        parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        api_key_path = os.path.join(parent_dir, "00 API Key", "KRX ID&PW.txt")
-        if os.path.exists(api_key_path):
-            try:
-                with open(api_key_path, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if line.startswith("ID :") or line.startswith("ID:"):
-                            os.environ['KRX_ID'] = line.split(":", 1)[1].strip()
-                        elif line.startswith("PW :") or line.startswith("PW:"):
-                            os.environ['KRX_PW'] = line.split(":", 1)[1].strip()
-            except Exception as e:
-                print(f"KRX 인증 파일 읽기 오류: {e}")
-
-init_krx_credentials()
-
 # 라이브러리 안전 로딩
-try:
-    from pykrx import stock
-    HAS_PYKRX = True
-except Exception:
-    stock = None
-    HAS_PYKRX = False
-
 try:
     import yfinance as yf
     HAS_YF = True
@@ -138,6 +75,183 @@ def evaluate_dividend_safety(payout_ratio, div_yield, eps=1.0, market=""):
     return "🟡 보통"
 
 import requests
+
+# ==========================================
+# 중앙 SQLite DB 및 KIS 토큰 연동 헬퍼
+# ==========================================
+def get_db_path():
+    """로컬 및 오라클 서버 환경의 krx_market_cache.db 파일 경로를 탐색하여 반환합니다."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00 Bookmarks", "data", "krx_market_cache.db"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "00 Bookmarks", "data", "krx_market_cache.db"),
+        os.path.join("/home/ubuntu/apps", "data", "krx_market_cache.db"),
+        r"D:\AI Investing\00 Bookmarks\data\krx_market_cache.db"
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+def get_db_status():
+    """SQLite DB 연결 상태, 최신 배당주 수집일자 및 종목 수를 반환합니다."""
+    db_path = get_db_path()
+    if not db_path:
+        return {'connected': False, 'date': None, 'count': 0, 'path': None}
+    try:
+        conn = sqlite3.connect(db_path)
+        c = conn.cursor()
+        c.execute("SELECT MAX(date), COUNT(DISTINCT ticker) FROM stock_daily_market WHERE date = (SELECT MAX(date) FROM stock_daily_market) AND dps > 0;")
+        row = c.fetchone()
+        conn.close()
+        if row and row[0]:
+            d_str = str(row[0])
+            d_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:]}" if len(d_str) == 8 else d_str
+            return {'connected': True, 'date': d_fmt, 'count': row[1], 'path': db_path}
+    except Exception as e:
+        print(f"DB status error: {e}")
+    return {'connected': False, 'date': None, 'count': 0, 'path': db_path}
+
+def get_kis_token_status():
+    """로컬 및 오라클 서버의 KIS 공용 토큰(kis_token.json) 유효성 및 만료 일시를 확인합니다."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00 API Key", "kis_token.json"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "00 API Key", "kis_token.json"),
+        os.path.join("/home/ubuntu/apps", "kis_token.json"),
+        r"D:\AI Investing\00 API Key\kis_token.json"
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                exp = data.get('expires_at')
+                token = data.get('access_token')
+                if token and exp:
+                    now_ts = datetime.datetime.now().timestamp()
+                    if exp > now_ts:
+                        exp_str = datetime.datetime.fromtimestamp(exp).strftime('%Y-%m-%d %H:%M')
+                        return {'available': True, 'expires_at_str': exp_str, 'path': p}
+            except Exception:
+                pass
+    return {'available': False, 'expires_at_str': None, 'path': None}
+
+def fetch_krx_history_naver(ticker, count=120):
+    """
+    네이버 fchart API를 통해 국내 종목 일별 종가 시계열을 수집 (인증 및 로그인 불필요, 0.1초 소요).
+    """
+    url = f"https://fchart.stock.naver.com/sise.nhn?symbol={str(ticker).zfill(6)}&timeframe=day&count={count}&requestType=0"
+    try:
+        r = requests.get(url, timeout=3)
+        root = et.fromstring(r.text)
+        rows = []
+        for item in root.findall('.//item'):
+            data = item.get('data', '').split('|')
+            if len(data) >= 5:
+                d_str = data[0]
+                d_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:]}" if len(d_str) == 8 else d_str
+                rows.append({
+                    'Date': pd.to_datetime(d_fmt),
+                    '종가': float(data[4])
+                })
+        if rows:
+            df = pd.DataFrame(rows).set_index('Date').sort_index()
+            return df
+    except Exception as e:
+        print(f"[fetch_krx_history_naver] {ticker} 수집 실패: {e}")
+    return pd.DataFrame()
+
+def load_korean_dividend_stocks_from_db(target_date: str = None):
+    """
+    중앙 SQLite DB(krx_market_cache.db)의 stock_daily_market 테이블에서
+    KOSPI 및 KOSDAQ 배당주 데이터를 조회하여 각각 TOP 100 DataFrame 리스트를 반환합니다.
+    """
+    db_path = get_db_path()
+    if not db_path:
+        print("[data_loader] SQLite DB 경로를 찾을 수 없습니다.")
+        return [], None
+
+    try:
+        conn = sqlite3.connect(db_path)
+        clean_target = str(target_date).replace('-', '').strip() if target_date else None
+        
+        c = conn.cursor()
+        c.execute("SELECT MAX(date) FROM stock_daily_market WHERE dps > 0;")
+        max_db_date = str(c.fetchone()[0] or '')
+        
+        chosen_date = clean_target if (clean_target and clean_target <= max_db_date) else max_db_date
+        if not chosen_date:
+            conn.close()
+            return [], None
+
+        query = """
+        SELECT date, ticker, name, market, close, market_cap, shares, dps, div_yield, eps
+        FROM stock_daily_market
+        WHERE date = ?
+          AND dps > 0
+          AND div_yield > 0
+          AND name NOT LIKE '%스팩%'
+          AND market_cap >= 100000000
+        """
+        df_raw = pd.read_sql_query(query, conn, params=(chosen_date,))
+        conn.close()
+
+        if df_raw.empty:
+            print(f"[data_loader] DB에 {chosen_date} 기준 배당주 데이터가 없습니다.")
+            return [], None
+
+        db_date_fmt = f"{chosen_date[:4]}-{chosen_date[4:6]}-{chosen_date[6:]}" if len(chosen_date) == 8 else chosen_date
+
+        sector_map = {}
+        if os.path.exists(MASTER_FILE):
+            try:
+                df_m = pd.read_csv(MASTER_FILE, dtype={'티커': str}, encoding='utf-8-sig')
+                if '티커' in df_m.columns and '업종' in df_m.columns:
+                    sector_map = dict(zip(df_m['티커'], df_m['업종']))
+            except Exception:
+                pass
+
+        dfs = []
+        for market_name in ['KOSPI', 'KOSDAQ']:
+            sub = df_raw[df_raw['market'] == market_name].copy()
+            if sub.empty:
+                continue
+                
+            sub['배당성향'] = np.where(
+                (sub['eps'] > 0) & (sub['dps'] > 0),
+                np.round((sub['dps'] / sub['eps']) * 100, 2),
+                np.nan
+            )
+            top100 = sub.sort_values(by='div_yield', ascending=False).head(100).copy().reset_index(drop=True)
+            top100['순위'] = range(1, len(top100) + 1)
+            top100['업종'] = top100['ticker'].map(lambda t: sector_map.get(t, '기타'))
+            top100['배당주기'] = top100['ticker'].apply(lambda t: '분기배당' if t in QUARTERLY_KR_STOCKS else '연배당')
+            top100['배당안전성'] = [
+                evaluate_dividend_safety(p, y, e, market_name)
+                for p, y, e in zip(top100['배당성향'], top100['div_yield'], top100['eps'])
+            ]
+            top100['기준일'] = db_date_fmt
+
+            rename_cols = {
+                'ticker': '티커',
+                'name': '종목명',
+                'market': '시장',
+                'close': '현재가',
+                'market_cap': '시가총액',
+                'dps': '배당금',
+                'div_yield': '배당수익률',
+                'eps': 'EPS'
+            }
+            top100 = top100.rename(columns=rename_cols)
+            cols = ['순위', '종목명', '티커', '시장', '업종', '시가총액', '현재가', '배당금', '배당수익률', '배당성향', '배당주기', '배당안전성', '기준일']
+            top100 = top100[cols]
+            dfs.append(top100)
+            print(f"[{market_name}] SQLite DB에서 {len(top100)}개 배당주 추출 완료 (기준일: {db_date_fmt})")
+
+        return dfs, db_date_fmt
+
+    except Exception as e:
+        print(f"[data_loader] SQLite DB 배당주 로드 예외: {e}")
+        return [], None
 
 # 한국거래소(KRX) 정규 휴장일 및 법정 공휴일 (2024~2027)
 KRX_HOLIDAYS = {
@@ -333,108 +447,72 @@ def update_market_data_for_date(target_date: str = None):
     print(f"[data_loader] 최신 시장 데이터 업데이트 시작 (전체: {target_date_any}, 한국: {target_date_kr}, 미국: {target_date_us})...")
     df_parts = []
 
-    # 1. 한국 시장 (KOSPI, KOSDAQ) - pykrx 펀더멘털 수집 후 포털 확정 종가 및 시가총액 2차 동기화
-    if HAS_PYKRX and stock:
-        for market_name in ['KOSPI', 'KOSDAQ']:
+    # 1. 한국 시장 (KOSPI, KOSDAQ) - SQLite DB 우선 수집 후 보정 및 폴백
+    df_kr_list, db_kr_date = load_korean_dividend_stocks_from_db(target_date_kr)
+    if df_kr_list and len(df_kr_list) == 2:
+        df_parts.extend(df_kr_list)
+        if db_kr_date:
+            target_date_kr = db_kr_date
+    else:
+        # DB 부재 또는 실패 시: 기존 마스터 파일 기반 네이버 증권 fchart 보정 폴백
+        print("[data_loader] SQLite DB 연결 불가/비어있음 -> 마스터 파일 및 네이버 증권 폴백 시작...")
+        if os.path.exists(MASTER_FILE):
             try:
-                fund = stock.get_market_fundamental_by_ticker(clean_date_kr, market=market_name)
-                cap = stock.get_market_cap_by_ticker(clean_date_kr, market=market_name)
-                sec = stock.get_market_sector_classifications(clean_date_kr, market=market_name)
-
-                df_kr = pd.DataFrame(index=fund.index)
-                df_kr['티커'] = fund.index
-                df_kr['종목명'] = sec['종목명'] if '종목명' in sec.columns else [stock.get_market_ticker_name(t) for t in fund.index]
-                df_kr['시장'] = market_name
-                df_kr['업종'] = sec['업종명'] if '업종명' in sec.columns else '기타'
-                df_kr['현재가'] = cap['종가'].astype(float)
-                df_kr['시가총액'] = cap['시가총액'].astype(float)
-                df_kr['상장주식수'] = cap['상장주식수'].astype(float) if '상장주식수' in cap.columns else 0.0
-                df_kr['배당금'] = fund['DPS'].astype(float)
-                df_kr['배당수익률'] = fund['DIV'].astype(float)
-                df_kr['EPS'] = fund['EPS'].astype(float)
-
-                # 스팩 및 배당금 0 종목 제외
-                df_kr = df_kr[~df_kr['종목명'].str.contains('스팩', na=False)]
-                df_kr = df_kr[df_kr['배당수익률'] > 0]
-                df_kr = df_kr[df_kr['배당금'] > 0]
-                df_kr = df_kr[df_kr['시가총액'] >= 100_000_000]
-
-                # 배당성향 1차 계산
-                df_kr['배당성향'] = np.where(
-                    (df_kr['EPS'] > 0) & (df_kr['배당금'] > 0),
-                    np.round((df_kr['배당금'] / df_kr['EPS']) * 100, 2),
-                    np.nan
-                )
-
-                # 배당수익률 기준 정렬 후 상위 120개 후보군 선별 (확정 종가 보정 후 최종 100개 확정)
-                df_candidate = df_kr.sort_values(by='배당수익률', ascending=False).head(120).copy().reset_index(drop=True)
-                cand_tickers = df_candidate['티커'].tolist()
-
-                # 네이버 증권 공식 fchart API 직접 병렬 동기화 (네이버 실거래 확정 종가 100% 일치)
                 import xml.etree.ElementTree as et
                 import requests
                 from requests.adapters import HTTPAdapter
 
-                price_map_kr = {}
-                session = requests.Session()
-                adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-                session.mount('https://', adapter)
+                df_m_kr = pd.read_csv(MASTER_FILE, dtype={'티커': str}, encoding='utf-8-sig')
+                for market_name in ['KOSPI', 'KOSDAQ']:
+                    sub_m = df_m_kr[df_m_kr['시장'] == market_name].copy()
+                    if not sub_m.empty:
+                        cand_tickers = sub_m['티커'].tolist()
+                        price_map_kr = {}
+                        session = requests.Session()
+                        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+                        session.mount('https://', adapter)
 
-                def fetch_naver_portal_price(t_code):
-                    try:
-                        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={t_code}&timeframe=day&count=1&requestType=0"
-                        r = session.get(url, timeout=1.5)
-                        node = et.fromstring(r.text).find('.//item')
-                        if node is not None:
-                            val = float(node.get('data').split('|')[4])
-                            if val > 0:
-                                return t_code, val
-                    except Exception:
-                        pass
-                    return t_code, None
+                        def fetch_naver_portal_price(t_code):
+                            try:
+                                url = f"https://fchart.stock.naver.com/sise.nhn?symbol={t_code}&timeframe=day&count=1&requestType=0"
+                                r = session.get(url, timeout=1.5)
+                                node = et.fromstring(r.text).find('.//item')
+                                if node is not None:
+                                    val = float(node.get('data').split('|')[4])
+                                    if val > 0:
+                                        return t_code, val
+                            except Exception:
+                                pass
+                            return t_code, None
 
-                with ThreadPoolExecutor(max_workers=15) as executor:
-                    fchart_res = list(executor.map(fetch_naver_portal_price, cand_tickers))
+                        with ThreadPoolExecutor(max_workers=15) as executor:
+                            fchart_res = list(executor.map(fetch_naver_portal_price, cand_tickers))
 
-                for t_code, p_val in fchart_res:
-                    if p_val is not None and p_val > 0:
-                        price_map_kr[t_code] = p_val
+                        for t_code, p_val in fchart_res:
+                            if p_val is not None and p_val > 0:
+                                price_map_kr[t_code] = p_val
 
-                # 확정 종가 반영 및 시가총액/배당수익률 재계산
-                for idx, row in df_candidate.iterrows():
-                    sym = row['티커']
-                    if sym in price_map_kr:
-                        new_price = price_map_kr[sym]
-                        shrs = row['상장주식수']
-                        old_price = row['현재가']
+                        for idx, row in sub_m.iterrows():
+                            sym = row['티커']
+                            if sym in price_map_kr:
+                                new_price = price_map_kr[sym]
+                                old_price = row['현재가']
+                                ratio = (new_price / old_price) if (old_price and old_price > 0) else 1.0
+                                sub_m.at[idx, '현재가'] = new_price
+                                if row['시가총액'] > 0:
+                                    sub_m.at[idx, '시가총액'] = round(row['시가총액'] * ratio, 0)
+                                if row['배당금'] > 0 and new_price > 0:
+                                    sub_m.at[idx, '배당수익률'] = round((row['배당금'] / new_price) * 100, 2)
 
-                        df_candidate.at[idx, '현재가'] = new_price
-                        # 시가총액 = 상장주식수 * 네이버 확정 종가
-                        if shrs and shrs > 0:
-                            df_candidate.at[idx, '시가총액'] = round(shrs * new_price, 0)
-                        elif old_price and old_price > 0 and row['시가총액'] > 0:
-                            df_candidate.at[idx, '시가총액'] = round(row['시가총액'] * (new_price / old_price), 0)
-
-                        # 배당수익률 = (배당금 / 네이버 확정 종가) * 100
-                        if row['배당금'] > 0 and new_price > 0:
-                            df_candidate.at[idx, '배당수익률'] = round((row['배당금'] / new_price) * 100, 2)
-
-                # 보정된 배당수익률 기준 재정렬 후 상위 100개 확정
-                df_kr_final = df_candidate.sort_values(by='배당수익률', ascending=False).head(100).copy().reset_index(drop=True)
-                df_kr_final['순위'] = range(1, len(df_kr_final) + 1)
-                df_kr_final['배당주기'] = df_kr_final['티커'].apply(lambda t: '분기배당' if t in QUARTERLY_KR_STOCKS else '연배당')
-                df_kr_final['배당안전성'] = [
-                    evaluate_dividend_safety(p, y, e, market_name)
-                    for p, y, e in zip(df_kr_final['배당성향'], df_kr_final['배당수익률'], df_kr_final['EPS'])
-                ]
-                df_kr_final['기준일'] = target_date_kr
-
-                cols = ['순위', '종목명', '티커', '시장', '업종', '시가총액', '현재가', '배당금', '배당수익률', '배당성향', '배당주기', '배당안전성', '기준일']
-                df_kr_final = df_kr_final[cols]
-                df_parts.append(df_kr_final)
-                print(f"[{market_name}] {len(df_kr_final)}개 종목 최신화 및 포털 종가/시가총액 동기화 완료 (동기화: {len(price_map_kr)}/{len(cand_tickers)}, 기준일: {target_date_kr})")
-            except Exception as e_kr:
-                print(f"[{market_name}] pykrx 수집 예외: {e_kr}")
+                        sub_m = sub_m.sort_values(by='배당수익률', ascending=False).head(100).copy().reset_index(drop=True)
+                        sub_m['순위'] = range(1, len(sub_m) + 1)
+                        sub_m['기준일'] = target_date_kr
+                        cols = ['순위', '종목명', '티커', '시장', '업종', '시가총액', '현재가', '배당금', '배당수익률', '배당성향', '배당주기', '배당안전성', '기준일']
+                        sub_m = sub_m[cols]
+                        df_parts.append(sub_m)
+                        print(f"[{market_name}] 마스터 파일 기반 네이버 종가 동기화 완료 ({len(sub_m)}개)")
+            except Exception as e_fb:
+                print(f"[data_loader] 마스터 파일 폴백 예외: {e_fb}")
 
     # 2. 미국 시장 (S&P 500, NASDAQ) - FDR 및 yfinance 병렬 종가 최신 동기화
     df_existing_master = pd.DataFrame()
@@ -560,7 +638,7 @@ def load_market_data(force_refresh=False):
 def load_stock_history_and_dividends(ticker, market, months=12, latest_date=None, latest_price=None, *args, **kwargs):
     """
     선택된 종목의 시계열 주가(일별 종가, 이동평균선) 및 역대 배당금 지급 내역(연도별 DPS) 수집.
-    - 1차: 한국 주식은 pykrx 실시간 OHLCV 우선 조회 -> 2차: yfinance 글로벌 폴백
+    - 1차: 한국 주식은 네이버 fchart 실시간 OHLCV 우선 조회 -> 2차: yfinance 글로벌 폴백
     - 3차: 타임존 완전 제거로 Plotly UTC 변환 시 하루 전으로 표시되는 버그 원천 차단
     - 4차: 테이블의 최신 검증 종가(latest_price, latest_date)와 동기화하여 시계열 데이터 누락/지연 원천 방지
     - 5차: Python 3.14 및 tz-aware/naive 비교 예외(TypeError) 원천 차단
@@ -586,17 +664,15 @@ def load_stock_history_and_dividends(ticker, market, months=12, latest_date=None
         start_date_str = start_dt.strftime("%Y-%m-%d")
         end_date_yf = (pd.to_datetime(end_date_str) + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
-        # 1. 한국 주식인 경우 pykrx OHLCV 우선 시도
-        if market in ['KOSPI', 'KOSDAQ'] and HAS_PYKRX and stock:
+        # 1. 한국 주식인 경우 네이버 fchart API 우선 시도 (초고속, 인증 불필요)
+        if market in ['KOSPI', 'KOSDAQ']:
             try:
-                s_d = start_date_str.replace('-', '')
-                e_d = end_date_str.replace('-', '')
-                df_krx = stock.get_market_ohlcv_by_date(s_d, e_d, str(ticker).zfill(6))
-                if not df_krx.empty and '종가' in df_krx.columns and len(df_krx) >= 5:
-                    df_price = pd.DataFrame(index=df_krx.index)
-                    df_price['종가'] = df_krx['종가'].astype(float).values
+                count_days = int(months * 25)
+                df_fchart = fetch_krx_history_naver(str(ticker).zfill(6), count=count_days)
+                if not df_fchart.empty and '종가' in df_fchart.columns and len(df_fchart) >= 5:
+                    df_price = df_fchart
             except Exception as e:
-                print(f"pykrx OHLCV 수집 실패 (yfinance 폴백 가동): {e}")
+                print(f"네이버 fchart OHLCV 수집 실패 (yfinance 폴백 가동): {e}")
 
         # 2. yfinance 시도 (미국 주식 및 한국 주식 폴백)
         yf_symbol = None
